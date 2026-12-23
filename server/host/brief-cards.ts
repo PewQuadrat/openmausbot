@@ -129,12 +129,15 @@ export function reminderCard(input: { event: CalendarEvent; timeZone?: string; n
 }
 
 export const BRIEF_ROWS = 6;
+export const BRIEF_ROWS_EXPANDED = 12;
 export const DISMISS_ACTION = "dismiss_row";
 export const DRAFT_ACTION = "draft_reply";
+export const SHOW_ALL_ACTION = "brief_show_all";
+export const APPLY_ACTION = "brief_apply";
 
-export interface BriefEmail { messageId: string; threadId: string; from: string; subject: string; why?: string; whyText?: ServerText; needsReply: boolean }
+export interface BriefEmail { messageId: string; threadId: string; from: string; subject: string; why?: string; whyText?: ServerText; needsReply: boolean; advice?: string }
 /** `page`: the live page a routine's run published; its row's Open page opens it, while Open opens the run's chat. */
-export interface BriefRow { text: string; note: string; open?: OpenTarget; page?: string; said?: { text?: WidgetText; note?: WidgetText } }
+export interface BriefRow { key?: string; text: string; note: string; open?: OpenTarget; page?: string; said?: { text?: WidgetText; note?: WidgetText }; advice?: string }
 /** A row that needs the person. `key` names what it is about in no particular language, so a new language is not news. */
 export type NeedRow = BriefRow & { key: string };
 export interface BriefMeeting { title: string; start: number; joinUrl?: string }
@@ -156,6 +159,8 @@ export interface BriefFacts {
   ideas?: BriefRow[];
   /** The morning brief's first line: what was done while the person was away, already in their words. */
   overnight?: string;
+  /** Sections whose rows are shown beyond the default six-row cap. */
+  expandedSections?: string[];
 }
 
 const BRIEF_TEXT = { line: 120, note: 160, sender: 40, label: 32, link: 600 } as const;
@@ -167,17 +172,28 @@ function senderName(rawFrom: string): string {
 }
 const sender = (email: BriefEmail, max: number, w: BriefWords): string => oneLine(senderName(email.from), max) || w.noSender;
 type RowWords = BriefRow["said"];
-const rowLines = (value: string, note: string, said: RowWords = {}): Node[] => [{ type: "Text", value: clip(value, BRIEF_TEXT.line), weight: "medium", ...(said.text ? i18n({ value: said.text }) : {}) }, ...(note ? [caption(note, said.note)] : [])];
-const rowBeside = (value: string, note: string, presses: Node[], said?: RowWords): Node =>
-  ({ type: "Row", gap: 3, align: "center", children: [{ type: "Col", flex: 1, children: rowLines(value, note, said) }, ...presses] });
-const rowUnder = (value: string, note: string, presses: Node[], said?: RowWords): Node =>
-  ({ type: "Col", gap: 1, children: [...rowLines(value, note, said), ...buttons(presses)] });
-function capped(rows: Node[], w: BriefWords): Node[] {
-  const shown = rows.slice(0, BRIEF_ROWS);
-  return rows.length > shown.length ? [...shown, caption(w.more(rows.length - shown.length), words("brief.card.more", { count: rows.length - shown.length }))] : shown;
+const rowLines = (value: string, note: string, said: RowWords = {}, advice?: string, w?: BriefWords): Node[] => [
+  { type: "Text", value: clip(value, BRIEF_TEXT.line), weight: "medium", ...(said.text ? i18n({ value: said.text }) : {}) },
+  ...(note ? [caption(note, said.note)] : []),
+  ...(advice && w ? [caption(`${w.recommendation}: ${advice}`, words("brief.card.recommendation", { text: advice }))] : []),
+];
+const rowBeside = (value: string, note: string, presses: Node[], said?: RowWords, advice?: string, w?: BriefWords): Node =>
+  ({ type: "Row", gap: 3, align: "center", children: [{ type: "Col", flex: 1, children: rowLines(value, note, said, advice, w) }, ...presses] });
+const rowUnder = (value: string, note: string, presses: Node[], said?: RowWords, advice?: string, w?: BriefWords): Node =>
+  ({ type: "Col", gap: 1, children: [...rowLines(value, note, said, advice, w), ...buttons(presses)] });
+const applyPress = (key: string, title: string, note: string, advice: string | undefined, w: BriefWords): Node[] => {
+  if (!advice) return [];
+  return [button(w.apply, { type: APPLY_ACTION, payload: { key: clip(key, 120), title: clip(title, 180), ...(note ? { note: clip(note, 180) } : {}), recommendation: clip(advice, 220) } }, true, words("brief.card.apply"))];
+};
+function capped(rows: Node[], w: BriefWords, sectionKey: string, expanded: boolean): Node[] {
+  const shown = rows.slice(0, expanded ? BRIEF_ROWS_EXPANDED : BRIEF_ROWS);
+  if (rows.length <= shown.length) return shown;
+  const rest = rows.length - shown.length;
+  if (expanded) return [...shown, caption(w.more(rest), words("brief.card.more", { count: rest }))];
+  return [...shown, ...buttons([button(w.showAll(rest), { type: SHOW_ALL_ACTION, payload: { section: sectionKey } }, false, words("brief.card.showAll", { count: rest }))])];
 }
-const section = (title: [string, string], rows: Node[], w: BriefWords, empty?: [string, string], after: Node[] = []): Node[] =>
-  [{ type: "Title", value: title[0], size: "sm", ...i18n({ value: words(title[1]) }) }, ...(rows.length ? capped(rows, w) : empty ? [text(empty[0], words(empty[1]))] : []), ...after];
+const section = (title: [string, string], rows: Node[], w: BriefWords, options: { key: string; expanded?: boolean; empty?: [string, string]; after?: Node[] }): Node[] =>
+  [{ type: "Title", value: title[0], size: "sm", ...i18n({ value: words(title[1]) }) }, ...(rows.length ? capped(rows, w, options.key, options.expanded === true) : options.empty ? [text(options.empty[0], words(options.empty[1]))] : []), ...(options.after ?? [])];
 const openButton = (target: OpenTarget | undefined, w: BriefWords): Node[] => (target ? [button(w.open, { type: "open_thread", payload: target }, false, words("brief.card.open"))] : []);
 const pageButton = (url: string | undefined, w: BriefWords): Node[] => { const link = httpsLink(url), open = link ? openUrl(link) : undefined; return open ? [button(w.openPage, open, false, words("brief.card.openPage"))] : []; };
 
@@ -188,11 +204,13 @@ function emailRow(email: BriefEmail, w: BriefWords): Node {
   const whoWords = senderName(email.from).trim() ? who : words("brief.part.noSender");
   const line = words("brief.card.emailLine", { sender: senderName(email.from).trim() ? sender(email, BRIEF_TEXT.sender, w) : words("brief.part.noSender"), subject: email.subject || words("brief.part.noSubject") });
   const noteWords = inboxNoteWords(email.why, email.whyText, email.needsReply) ?? (email.needsReply ? (email.why ? words("brief.card.waitingReplyWhy", { why: email.why }) : words("brief.card.waitingReply")) : email.why ? undefined : words("brief.card.important"));
-  return rowUnder(`${sender(email, BRIEF_TEXT.sender, w)}: ${email.subject || w.noSubject}`, note, [
-    button(w.draftReply(who), { type: DRAFT_ACTION, payload: { messageId: email.messageId } }, true, words("brief.card.draftReply", { who: whoWords })),
+  const title = `${sender(email, BRIEF_TEXT.sender, w)}: ${email.subject || w.noSubject}`;
+  return rowUnder(title, note, [
+    ...applyPress(`email:${email.messageId}`, title, note, email.advice, w),
+    button(w.draftReply(who), { type: DRAFT_ACTION, payload: { messageId: email.messageId } }, !email.advice, words("brief.card.draftReply", { who: whoWords })),
     ...(gmail ? [button(w.openInGmail, gmail, false, words("brief.card.openGmail"))] : []),
     button(w.dismiss(who), { type: DISMISS_ACTION, payload: { messageId: email.messageId } }, false, words("brief.card.dismissEmail", { who: whoWords })),
-  ], { text: line, ...(noteWords ? { note: noteWords } : {}) });
+  ], { text: line, ...(noteWords ? { note: noteWords } : {}) }, email.advice, w);
 }
 
 const longDate = (now: number, timeZone: string | undefined, language: string | undefined): string =>
@@ -201,25 +219,29 @@ const longDate = (now: number, timeZone: string | undefined, language: string | 
 export function briefCard(facts: BriefFacts): BuiltCard {
   const { timeZone: zone, language } = facts;
   const w = briefWords(language);
+  const expanded = new Set(facts.expandedSections ?? []);
   const replies = facts.emails.filter((email) => email.needsReply);
   const important = facts.emails.filter((email) => !email.needsReply);
-  const needRows = [...replies.map((email) => emailRow(email, w)), ...facts.needs.map((row) => rowBeside(row.text, row.note, openButton(row.open, w), row.said))];
+  const needRows = [
+    ...replies.map((email) => emailRow(email, w)),
+    ...facts.needs.map((row) => rowBeside(row.text, row.note, [...applyPress(row.key, row.text, row.note, row.advice, w), ...openButton(row.open, w)], row.said, row.advice, w)),
+  ];
   const meetings = [...(facts.meetings ?? [])].sort((a, b) => a.start - b.start);
   const meetingRows = meetings.map((meeting) => rowBeside(`${clockTime(meeting.start, zone, language)} · ${meeting.title}`, "", joinButton(meeting, w.join),
     { text: words("brief.card.meetingLine", { time: moment(meeting.start, "clock", zone), title: meeting.title }) }));
   const waiting = facts.waiting === true ? w.waitingMany : facts.waiting ? w.waitingCount(facts.waiting) : undefined;
   const importantRows = important.map((email) => emailRow(email, w));
   const waitingNotice = waiting ? [caption(waiting, facts.waiting === true ? words("brief.card.waitingMany") : words(facts.waiting === 1 ? "brief.card.waitingOne" : "brief.card.waitingOther", { count: facts.waiting || 0 }))] : [];
-  const routineRows = facts.routines.map((row) => rowBeside(row.text, row.note, [...pageButton(row.page, w), ...openButton(row.open, w)], row.said));
-  const ideaRows = (facts.ideas ?? []).map((row) => rowBeside(row.text, row.note, [], row.said));
+  const routineRows = facts.routines.map((row) => rowBeside(row.text, row.note, [...applyPress(row.key ?? "", row.text, row.note, row.advice, w), ...pageButton(row.page, w), ...openButton(row.open, w)], row.said, row.advice, w));
+  const ideaRows = (facts.ideas ?? []).map((row) => rowBeside(row.text, row.note, applyPress(row.key ?? "", row.text, row.note, row.advice, w), row.said, row.advice, w));
   const children: Node[] = [
     ...(facts.overnight ? [{ type: "Text", value: clip(facts.overnight, BRIEF_TEXT.note * 2), weight: "medium" }] : []),
     ...(facts.intro ? [caption(w.intro, words("brief.card.intro"))] : []),
-    ...section([w.needsYou, "brief.card.needsYou"], needRows, w, [w.nothingNeedsYou, "brief.card.nothingNeedsYou"]),
-    ...(facts.meetings === null ? [] : section([w.yourDay, "brief.card.yourDay"], meetingRows, w, [w.noMoreMeetings, "brief.card.noMeetings"])),
-    ...(importantRows.length || waitingNotice.length ? section([w.importantEmails, "brief.card.importantEmails"], importantRows, w, undefined, waitingNotice) : []),
-    ...(routineRows.length ? section([w.routines, "brief.card.routines"], routineRows, w) : []),
-    ...(ideaRows.length ? section([w.ideas, "brief.card.ideas"], ideaRows, w) : []),
+    ...section([w.needsYou, "brief.card.needsYou"], needRows, w, { key: "needs", expanded: expanded.has("needs"), empty: [w.nothingNeedsYou, "brief.card.nothingNeedsYou"] }),
+    ...(facts.meetings === null ? [] : section([w.yourDay, "brief.card.yourDay"], meetingRows, w, { key: "meetings", expanded: expanded.has("meetings"), empty: [w.noMoreMeetings, "brief.card.noMeetings"] })),
+    ...(importantRows.length || waitingNotice.length ? section([w.importantEmails, "brief.card.importantEmails"], importantRows, w, { key: "emails", expanded: expanded.has("emails"), after: waitingNotice }) : []),
+    ...(routineRows.length ? section([w.routines, "brief.card.routines"], routineRows, w, { key: "routines", expanded: expanded.has("routines") }) : []),
+    ...(ideaRows.length ? section([w.ideas, "brief.card.ideas"], ideaRows, w, { key: "ideas", expanded: expanded.has("ideas") }) : []),
   ];
   const parts = [
     needRows.length && w.summary.needs(needRows.length),

@@ -4,6 +4,7 @@ import type { ServerText } from "../../shared/server-text.ts";
 // on the first open of the day and after three hours away, and tells the person once per update. Presence, the brief's home and its rows live in brief.json,
 // ids and times only; the senders and subjects it shows are read back from Gmail by id after a restart. Where a morning
 // time is set, the day's brief is also posted and pushed then, led by what was done while the person was away.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -20,7 +21,8 @@ import type { RoutineRun } from "../routines.ts";
 import type { BotRecord, Message, Store } from "../store.ts";
 import { answered, localDate, qualifies, validZone } from "./check-plan.ts";
 import { parseWatchResult } from "./check-prompts.ts";
-import { briefCard, clockTime, DISMISS_ACTION, DRAFT_ACTION, moment, prepCard, reminderCard, words, type BriefEmail, type BriefFacts, type BriefRow, type BuiltCard, type NeedRow } from "./brief-cards.ts";
+import { briefCard, clockTime, DISMISS_ACTION, DRAFT_ACTION, moment, prepCard, reminderCard, SHOW_ALL_ACTION, words, type BriefEmail, type BriefFacts, type BriefRow, type BuiltCard, type NeedRow } from "./brief-cards.ts";
+import type { AdviceRow } from "./brief-advice.ts";
 import { briefWords, type BriefWords } from "./brief-words.ts";
 import { proactiveOwner } from "./proactive-owner.ts";
 import type { CheckReport } from "./routine-checks.ts";
@@ -66,6 +68,10 @@ const stateSchema = z.object({
   /** The last day the morning brief went out, and that morning's first line. */
   morningOn: z.string().max(10).optional(),
   morningLine: z.object({ day: z.string().max(10), text: z.string().max(400) }).optional(),
+  /** Sections expanded by the person today, so every row is shown. */
+  expanded: z.record(z.string().max(32), z.string().max(10)).optional(),
+  /** One-line recommendations written for rows, by row id and content fingerprint. */
+  advice: z.record(z.string().max(600), z.object({ fp: z.string().max(64), text: z.string().max(240), at })).optional(),
 });
 type BriefState = z.infer<typeof stateSchema>;
 type Important = BriefState["important"][number];
@@ -101,6 +107,8 @@ export interface BriefDeps {
   ideas?(botId: string): { ideas: string[]; conversations: number };
   /** A meeting prep card was posted. */
   prepped?(): void;
+  /** One-line recommendations for the brief's rows, written by the bot's own AI; omitted rows need no action. */
+  advise?(bot: BotRecord, rows: AdviceRow[], language?: string): Promise<Record<string, string>>;
   morning?: MorningDeps;
 }
 
@@ -251,7 +259,7 @@ export function createBrief(deps: BriefDeps) {
       const open = run.threadId && deps.store.taskByThread(run.botId, run.threadId) ? { botId: run.botId, threadId: run.threadId } : undefined;
       const name = oneLine(run.routineName, 80), note = run.status === "completed" ? firstSentence(run.output ?? "") : oneLine(run.error ?? "", 140);
       const page = run.status === "completed" && open ? publishedPage(run) : undefined;
-      if (run.status === "completed") done.push({ text: name, note: clip(firstSentence(run.output ?? "") || w.finished, 140), ...(open ? { open } : {}), ...(page ? { page } : {}), ...(note ? {} : { said: { note: words("brief.row.finished") } }) });
+      if (run.status === "completed") done.push({ key: `routine:${run.id}`, text: name, note: clip(firstSentence(run.output ?? "") || w.finished, 140), ...(open ? { open } : {}), ...(page ? { page } : {}), ...(note ? {} : { said: { note: words("brief.row.finished") } }) });
       else needs.push({ key: `routine:${name}:${run.status}`, text: run.status === "missed" ? w.missed(name) : w.failed(name), note: clip(oneLine(run.error ?? "", 140) || w.didNotFinish, 140), ...(open ? { open } : {}),
         said: { text: words(run.status === "missed" ? "brief.row.missed" : "brief.row.failed", { name }), ...(note ? watchFailureWords(note) : { note: words("brief.row.didNotFinish") }) } });
     }
@@ -302,12 +310,13 @@ export function createBrief(deps: BriefDeps) {
       return header ? [{ messageId: row.messageId, threadId: row.threadId, from: header.from, subject: header.subject, needsReply: row.needsReply, ...(header.why ? { why: header.why, ...(header.whyText ? { whyText: header.whyText } : {}) } : {}) }] : [];
     });
     const dreamt = deps.ideas?.(chiefBot.id);
-    const ideas = (dreamt?.ideas ?? []).map((idea): BriefRow => ({ text: idea, note: w.noticedAcross(dreamt!.conversations), said: { note: words("brief.row.noticedAcross", { count: String(dreamt!.conversations) }) } }));
+    const ideas = (dreamt?.ideas ?? []).map((idea, index): BriefRow => ({ key: `idea:${index}`, text: idea, note: w.noticedAcross(dreamt!.conversations), said: { note: words("brief.row.noticedAcross", { count: String(dreamt!.conversations) }) } }));
+    const expandedSections = Object.entries(state.expanded ?? {}).filter(([, expandedDay]) => expandedDay === day).map(([section]) => section);
     return {
       now: at, ...(zone ? { timeZone: zone } : {}), ...(language ? { language } : {}), intro: state.introducedOn === undefined || state.introducedOn === day,
       ...(state.morningLine?.day === day ? { overnight: state.morningLine.text } : {}),
       needs: [...troubleRows, ...failed, ...clashRows, ...needsYouRows(w), ...unfencedRows],
-      meetings, emails, ...(waiting !== undefined ? { waiting } : {}), routines: done, ...(ideas.length ? { ideas } : {}),
+      meetings, emails, ...(waiting !== undefined ? { waiting } : {}), routines: done, ...(ideas.length ? { ideas } : {}), ...(expandedSections.length ? { expandedSections } : {}),
     };
   }
 
@@ -332,6 +341,49 @@ export function createBrief(deps: BriefDeps) {
         return;
       }
     }
+  }
+
+  /** Adds cached or newly written one-line recommendations to the rows that can use one. */
+  async function ensureAdvice(bot: BotRecord, built: BriefFacts, language: string | undefined): Promise<void> {
+    const entries: Array<{ key: string; kind: AdviceRow["kind"]; text: string; note?: string; fp: string; set: (text: string) => void }> = [];
+    const fingerprint = (kind: AdviceRow["kind"], text: string, note: string) =>
+      createHash("sha256").update(`${language ?? ""}\u0000${kind}\u0000${text}\u0000${note}`).digest("hex").slice(0, 32);
+    const add = (key: string, kind: AdviceRow["kind"], text: string, note: string | undefined, set: (text: string) => void) => {
+      if (!key) return;
+      entries.push({ key, kind, text, ...(note ? { note } : {}), fp: fingerprint(kind, text, note ?? ""), set });
+    };
+    for (const row of built.needs) add(row.key, "need", row.text, row.note, (value) => { row.advice = value || undefined; });
+    for (const email of built.emails) {
+      const note = [email.why, email.needsReply ? "needs reply" : ""].filter(Boolean).join(" · ");
+      add(`email:${email.messageId}`, "email", `${email.from}: ${email.subject}`, note || undefined, (value) => { email.advice = value || undefined; });
+    }
+    for (const row of built.routines) if (row.key) add(row.key, "routine", row.text, row.note, (value) => { row.advice = value || undefined; });
+    for (const row of built.ideas ?? []) if (row.key) add(row.key, "idea", row.text, row.note, (value) => { row.advice = value || undefined; });
+    const cache = { ...state.advice };
+    const cached = (entry: (typeof entries)[number]): boolean => {
+      const hit = cache[entry.key];
+      if (!hit || hit.fp !== entry.fp) return false;
+      entry.set(hit.text);
+      return true;
+    };
+    const missing = entries.filter((entry) => !cached(entry));
+    if (!missing.length || !deps.advise) return;
+    let answer: Record<string, string>;
+    try {
+      answer = await deps.advise(bot, missing.map((entry) => ({ key: entry.key, kind: entry.kind, text: entry.text, ...(entry.note ? { note: entry.note } : {}) })), language);
+    } catch (error) {
+      console.warn(`brief: recommendations could not be written: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    const at = now();
+    for (const entry of missing) {
+      const text = oneLine(answer[entry.key] ?? "", 200);
+      cache[entry.key] = { fp: entry.fp, text, at };
+      entry.set(text);
+    }
+    const kept = Object.entries(cache).sort((a, b) => b[1].at - a[1].at).slice(0, 400);
+    state.advice = Object.fromEntries(kept);
+    save();
   }
 
   /** Posts today's brief, or edits it in place. `create`: post one when it has anything to show, not only what needs the
@@ -359,6 +411,7 @@ export function createBrief(deps: BriefDeps) {
         return null;
       }
       dirty = false;
+      await ensureAdvice(bot, built, built.language);
       const card = briefCard(built);
       const json = JSON.stringify(card.card);
       if (existing && written?.messageId === existing.card.messageId && written.json === json && !options.morning) return { botId: bot.id, threadId, worth };
@@ -538,12 +591,21 @@ export function createBrief(deps: BriefDeps) {
     return card !== undefined && card.threadId === threadId && card.messageId === messageId;
   };
 
-  /** Security invariant: only the owner or an admin dismisses, only on the brief card itself, and the press starts no
-   * turn. Null for any other press, which goes to the bot as usual. */
+  /** Security invariant: only the owner or an admin dismisses or expands rows, only on the brief card itself, and the press
+   * starts no turn. Null for any other press, which goes to the bot as usual. */
   function serverPress(bot: Pick<BotRecord, "id">, threadId: string, messageId: string, action: WidgetAction, auth: RequestAuth): "handled" | "refused" | null {
-    if (deps.hosted || action.type !== DISMISS_ACTION || !briefRow(threadId, messageId) || state.card?.botId !== bot.id) return null;
+    if (deps.hosted || (action.type !== DISMISS_ACTION && action.type !== SHOW_ALL_ACTION) || !briefRow(threadId, messageId) || state.card?.botId !== bot.id) return null;
     if (deps.store.messagesFor(threadId).find((row) => row.id === messageId)?.serverCard !== true) return null;
     if (!ownerOrAdmin(auth)) return "refused";
+    if (action.type === SHOW_ALL_ACTION) {
+      const section = isRecord(action.payload) && typeof action.payload.section === "string" ? action.payload.section.slice(0, 32) : "";
+      if (section) {
+        state.expanded = { ...Object.fromEntries(Object.entries(state.expanded ?? {}).filter(([, day]) => day === today())), [section]: today() };
+        save();
+        void render({ create: false, notify: false });
+      }
+      return "handled";
+    }
     const target = isRecord(action.payload) && typeof action.payload.messageId === "string" ? action.payload.messageId : null;
     if (!target) return "handled";
     const header = headers.get(target);

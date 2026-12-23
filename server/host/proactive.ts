@@ -83,6 +83,8 @@ export interface ProactiveDeps {
   helpers?: { decider: Pick<Decider, "choose">; extractor: Pick<Extractor, "extract"> };
   /** The owner's last nightly dream, for the brief's Ideas. */
   ideas?: BriefDeps["ideas"];
+  /** Recommendations for the brief's rows, written by the bot's own AI. */
+  advise?: BriefDeps["advise"];
   /** What the proactive bot did, counted as it happens: emails sorted, replies drafted, meetings prepared. */
   counted?(kind: ValueKind, count: number): void;
   /** A new Cloud's first look, confined like a read-and-draft run. */
@@ -130,6 +132,7 @@ export function createProactive(deps: ProactiveDeps) {
     keep: (key) => checks.commit(key),
     items: (key) => checks.items(key),
     ...(deps.ideas ? { ideas: deps.ideas } : {}),
+    ...(deps.advise ? { advise: deps.advise } : {}),
     prepped: () => deps.counted?.("prepped", 1),
     ...(deps.morning ? { morning: deps.morning } : {}),
   });

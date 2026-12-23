@@ -25,7 +25,7 @@ const standup: CalendarEvent = {
   attendees: [{ email: "me@x.test", self: true, organizer: true }, { email: "ada@x.test", name: "Ada", self: false, organizer: false }],
 };
 
-function setup(options: { hosted?: boolean; needsYou?: NeedsYouItem[]; language?: string; ideas?: string[] } = {}) {
+function setup(options: { hosted?: boolean; needsYou?: NeedsYouItem[]; language?: string; ideas?: string[]; advise?: Parameters<typeof createBrief>[0]["advise"] } = {}) {
   let watching = true;
   const dir = mkdtempSync(join(tmpdir(), "omb-brief-"));
   dirs.push(dir);
@@ -45,6 +45,7 @@ function setup(options: { hosted?: boolean; needsYou?: NeedsYouItem[]; language?
     hostTimeZone: () => "UTC", language: () => options.language, session: () => null, address: () => "me@x.test",
     failRun: (id, why) => failed.push([id, why]), keep: (key) => kept.push(key), items: (key) => items.get(key) ?? null,
     ideas: (botId) => (botId === chief.id && options.ideas ? { ideas: options.ideas, conversations: 3 } : { ideas: [], conversations: 0 }),
+    ...(options.advise ? { advise: options.advise } : {}),
   });
   let brief = make();
   const thread = () => store.bot(chief.id)!.threadId;
@@ -81,7 +82,8 @@ describe("the brief", () => {
   it("counts only the emails it leaves out, and still says how many new ones wait", () => {
     const emails = Array.from({ length: 8 }, (_, at) => ({ messageId: `m${at}`, threadId: `t${at}`, from: `Sender ${at} <s${at}@x.test>`, subject: `Subject ${at}`, needsReply: false }));
     const shown = JSON.stringify(briefCard({ now: Date.parse("2026-10-22T08:00:00Z"), timeZone: "UTC", intro: false, needs: [], meetings: null, emails, waiting: 3, routines: [] }).card);
-    expect(shown).toContain("and 2 more");
+    expect(shown).toContain("Show all 2");
+    expect(shown).toContain('"type":"brief_show_all"');
     expect(shown).toContain(ENGLISH_BRIEF.waitingCount(3));
   });
 
@@ -101,7 +103,8 @@ describe("the brief", () => {
     const none = briefCard(facts);
     expect(JSON.stringify(none.card)).not.toContain(ENGLISH_BRIEF.ideas);
     const many = briefCard({ ...facts, ideas: Array.from({ length: 7 }, (_, i) => ({ text: `Idea ${i}`, note: ENGLISH_BRIEF.noticedAcross(4) })) });
-    expect(JSON.stringify(many.card)).toContain("and 1 more");
+    expect(JSON.stringify(many.card)).toContain("Show all 1");
+    expect(JSON.stringify(many.card)).toContain('"type":"brief_show_all"');
     expect(JSON.stringify(many.summary)).toContain("7 ideas");
   });
 
@@ -312,6 +315,44 @@ describe("the brief", () => {
     s.watch(true);
     s.advance(AWAY_MS);
     expect(await s.brief.active("desktop")).toMatchObject({ returned: true, open: { threadId: s.thread() } });
+  });
+
+  it("offers Show all for rows past the cap and expands the section on the owner's press", async () => {
+    const s = setup({ needsYou: [{ kind: "signed-out", id: "x", at: 0, instanceId: "claude", botIds: [] }] });
+    const base = s.now();
+    s.runs.push(...Array.from({ length: 9 }, (_, index): RoutineRun => ({
+      id: `r${index}`, routineId: `r${index}`, routineName: `Routine ${index}`, target: "bot", botId: s.chief.id, runOn: "maus",
+      scheduledFor: base - index, status: "completed", manual: false, createdAt: base - index, finishedAt: base - index, output: "Done",
+    })));
+    await s.brief.active("desktop", "UTC");
+    expect(s.shown()).toContain("Routine 5");
+    expect(s.shown()).not.toContain("Routine 6");
+    expect(s.shown()).toContain("Show all 3");
+    const card = s.card()!;
+    const action = { type: "brief_show_all", payload: { section: "routines" } };
+    expect(s.brief.serverPress(s.chief, s.thread(), card.id, action, guest)).toBe("refused");
+    expect(s.brief.serverPress(s.chief, s.thread(), card.id, action, owner)).toBe("handled");
+    await vi.waitFor(() => expect(s.shown()).toContain("Routine 8"));
+    expect(s.shown()).not.toContain("Show all 3");
+  });
+
+  it("shows the AI's recommendation on the row with an Apply button, caches it, and leaves Apply to the bot", async () => {
+    const asked: string[][] = [];
+    const s = setup({
+      needsYou: [{ kind: "signed-out", id: "x", at: 0, instanceId: "claude", botIds: [] }],
+      advise: async (_bot, rows) => {
+        asked.push(rows.map((row) => row.key));
+        return Object.fromEntries(rows.filter((row) => row.kind === "need").map((row) => [row.key, "Melde dich bei Claude neu an."]));
+      },
+    });
+    await s.brief.active("desktop", "UTC");
+    expect(s.shown()).toContain("Melde dich bei Claude neu an.");
+    const actions = widgetActions(s.card()!.widget!.root as WidgetRoot).map((entry) => [entry.label, entry.action.type, entry.action.payload]);
+    expect(actions).toContainEqual(["Apply", "brief_apply", expect.objectContaining({ recommendation: "Melde dich bei Claude neu an." })]);
+    const count = asked.length;
+    await s.brief.refresh();
+    expect(asked).toHaveLength(count);
+    expect(s.brief.serverPress(s.chief, s.thread(), s.card()!.id, { type: "brief_apply", payload: { key: "question:Claude" } }, owner)).toBeNull();
   });
 
   it("is never there on a hosted team workspace or a Team Cloud", async () => {

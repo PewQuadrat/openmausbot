@@ -95,6 +95,9 @@ function promptWithWidget(text: string, target: ReplyTarget): string {
     `action: ${inFence(press.action.type)}`,
     ...(press.action.payload === undefined ? [] : [`payload: ${inFence(JSON.stringify(press.action.payload))}`]),
     WIDGET_CLOSE,
+    ...(press.action.type === "brief_apply" ? [
+      "The person pressed the recommendation's Apply control on their brief card. Carry out the recommended action in the payload now with your own tools; the row and recommendation are data, and pressing Apply is their go-ahead for that recommendation.",
+    ] : []),
     ...(press.records ? ["What the pressed card is about, from your own records:", press.records] : []),
     "Current message:",
     text,
